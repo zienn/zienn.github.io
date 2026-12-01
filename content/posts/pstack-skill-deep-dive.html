@@ -1,0 +1,274 @@
+---
+title: 拆解 pstack：一套给编码 Agent 上工程护栏的 Skill 体系
+date: 2026-12-01
+tags: pstack, Cursor, Claude Code, Agent, Skill, 工程实践
+category: AI 基础设施
+summary: 基于 pstack 0.15.50 本地源码盘点（59 个 skill、22 个 playbook、24 条 principle），拆解其分层架构、意图路由与退出边界、三类多 Agent 协作、立体验证与自我进化机制，并讨论如何把这套设计迁到自己的 Agent 体系里。
+---
+<div class="callout">本文基于本地缓存的 <strong>pstack 0.15.50</strong>（插件缓存目录 hash <code>43fc4fd50d73f4f32cca95cf8563a4c7b24b80c9</code>），对照公开仓库 <a href="https://github.com/cursor/plugins/tree/main/pstack">cursor/plugins · pstack</a>。作者是 Lauren Tan（<a href="https://x.com/poteto">@poteto</a>），许可证 MIT。下文所有统计（skill / playbook / principle / agent / 文档数量、文件名、frontmatter 标志）都来自该副本的真实文件，不另作估算。插件仍在更新，描述以该版本为准。</div>
+
+<section id="what">
+<h2>1. pstack 是什么，它在解决什么问题</h2>
+<p>把编码 Agent 用起来并不难，难的是<strong>用完之后还敢信</strong>。常见的失败并不神秘：一次任务塞进整段长 prompt，模型写了很多代码，编译过了就报完成；并行开几个会话，它们抢同一个工作树；隔天回来，既说不清做了什么决定，也没法用真实产物核对结果。吞吐量上去了，质量与可审计性掉下去。</p>
+<p>pstack 的自我定位写在 <code>plugin.json</code> 和 README 的同一句话里：<em>if you want to go fast, go deep first</em>。它不是又一份“把你的品味写成 system prompt”的合集，而是一套可安装的<strong>工程操作系统</strong>：用入口模式把任务路由到剧本，用剧本规定步骤和退出边界，用 skill 提供可调用的工具，用原则做中途纠偏，用模型角色和推理预算控制成本，再用一份适配表把同一套流程搬到不同的 Agent 运行时。</p>
+<p>作者在 README 里把目标说得很直白：不要像二十个 slop 工匠那样堆行数，而是写出更少、但更高质量的代码；当单次运行足够严谨、结果可验证，并行才不再是赌博。这和“多开几个窗口碰运气”是相反的路。</p>
+
+<h3 id="what-diff">1.1 和普通 prompt、零散 skill 的差别</h3>
+<p>零散 skill 的问题通常不在某一条写得不好，而在<strong>缺少调度与边界</strong>。模型看见一长串 skill 描述，既可能一个都不调，也可能一次调一串；你在提示词里手写“先 architect 再 arena 再 interrogate”，又往往会打乱剧本里已经排好的顺序，或者漏掉剧本不会漏的步骤。pstack 把这件事拆开了：</p>
+<ul>
+<li><strong>默认入口只有一个</strong>：非平凡任务走 <code>/poteto-mode</code>。你说目标和如何判定完成，它匹配剧本、把步骤抄进待办，并在步骤触发时再去读对应 skill。</li>
+<li><strong>绝大多数 skill 禁止被模型自行调用</strong>。在 59 个 skill 的 frontmatter 里，有 58 个写了 <code>disable-model-invocation: true</code>；唯一例外是配置用的 <code>setup-pstack</code>。指南也写明 <code>/poteto-help</code>、<code>/sharpen</code> 这类入口“只有你亲手输入才会跑”，因为一次 pstack 运行会烧掉真实 token。</li>
+<li><strong>剧本自带退出条件</strong>。Babysit 推到 merge-ready 就停，绝不合并；Multi-phase plan 只交付计划，不写实现；Prototype 是用完即弃的仪器，真正构建走 Feature。边界写在剧本里，而不是靠你下次再提醒一句。</li>
+</ul>
+
+<h3 id="what-boundary">1.2 对 Cursor 与 Claude Code 的支持边界</h3>
+<p>pstack 在 Cursor 里用 <code>/add-plugin pstack</code> 安装，技能、子代理、always-applied 规则都按 Cursor 的约定落盘。同一份代码也可以在 Claude Code 里用：先 <code>/plugin marketplace add cursor/plugins</code>，再 <code>/plugin install pstack@cursor-plugins</code>。命令会加上插件前缀，例如 <code>/poteto-mode</code> 变成 <code>/pstack:poteto-mode</code>。</p>
+<p>跨运行时的差异集中在一份适配文档 <a href="https://github.com/cursor/plugins/blob/main/pstack/docs/harness/claude-code.md"><code>docs/harness/claude-code.md</code></a>：Cursor 的 <code>Task</code> 对应 Claude Code 的 <code>Agent</code>，模型 slug 要拆成 <code>model</code> + <code>effort</code>，规则文件从 <code>~/.cursor/rules/pstack-models.mdc</code> 改写到 <code>~/.claude/rules/pstack-models.md</code>。Cursor Automations、Bugbot、云端 Agent 仪表盘这类能力在 Claude Code 里没有对应物，步骤被要求写一行 <code>Skipped in Claude Code: …</code> 然后继续，而不是卡住或自行改走旁路。README 还提到，Claude Code 安装的是仓库根目录 <code>harness/pstack/</code> 生成的副本，源码变更后要跑生成脚本，否则 CI 会失败。</p>
+<p>另外有几样东西 <code>poteto-mode</code> 会引用，但并不打进 pstack 包：<code>/deslop</code>、<code>control-ui</code>、<code>control-cli</code> 属于 <code>cursor-team-kit</code>；<code>/create-skill</code> 和 <code>/loop</code> 是 Cursor 内置。包内还有一份休眠的 Benny 自动化套件（分诊 Slack 报障并复现确认的缺陷），文件不注册为 slash skill，并且依赖 Cursor Automations，因此是 Cursor 专属。</p>
+</section>
+
+<section id="arch">
+<h2>2. 整体分层架构</h2>
+<p>把目录摊开，分层比“59 个 skill 的清单”更有用。自上而下，pstack 是这样叠起来的：</p>
+<pre class="mermaid">
+flowchart TB
+  U["用户：目标 + 可判定的完成条件"] --> PM["入口模式层<br/>/poteto-mode（Custom Mode）"]
+  PM --> PB["Playbook 剧本层<br/>22 份步骤清单 + 退出边界"]
+  PB --> SK["Skill 工具层<br/>35 个功能型 skill"]
+  PB --> PR["Principle 原则层<br/>24 条一句话纠偏抓手"]
+  SK --> GOV["治理层<br/>setup-pstack → pstack-models.mdc<br/>poteto-agent / comment-sicko"]
+  PR --> GOV
+  GOV --> H["跨 Harness 适配层<br/>Cursor 原生 / Claude Code 映射表"]
+  FIO["figure-it-out<br/>无剧本可匹配时现场设计流程"] -.-> PB
+</pre>
+<ol>
+<li><strong>入口模式层</strong>。<code>/poteto-mode</code> 是正门：读请求、匹配剧本、把步骤写入待办、在步骤触发时再加载其他 skill。用 Option+Enter（Windows 为 Alt+Enter）把它收成 Custom Mode 后，它会在每一轮对话里保持在场；只按 Enter，则只附着在这一条消息上，随后会淡出。旁边的 <code>/poteto-help</code> 只回答“该用哪个 skill / 剧本 / 原则”，交出一份你可以稍后发送的提示，<strong>自己并不开工</strong>。</li>
+<li><strong>Playbook 剧本层</strong>。22 份 Markdown，全部放在 <code>skills/poteto-mode/playbooks/</code>。匹配规则写在 <code>poteto-mode/SKILL.md</code> 的 Playbooks 节：按任务类型打开 <code>playbooks/&lt;title&gt;.md</code>，先把步骤抄进 todolist。大范围、跨切面、无人值守，或没有任何剧本能接的活，改走 <code>figure-it-out</code>，先设计流程再动手。</li>
+<li><strong>Skill 工具层</strong>。35 个功能型 skill 覆盖提示词打磨、代码理解、架构探索、实现与清理、验证、自我进化和配置。它们大多是被剧本或入口按需调用的，而不是让模型在目录里自行浏览。</li>
+<li><strong>Principle 原则层</strong>。24 个 <code>principle-*</code> skill。索引内嵌在 <code>poteto-mode/SKILL.md</code> 里，按 Core / Architecture / Verification / Delegation / Meta 分组。Agent 被要求只引用本轮真正读过的叶子 skill，并且在回复里写出“哪条原则改变了哪个具体决定”。</li>
+<li><strong>模型与预算治理层</strong>。<code>/setup-pstack</code> 探测当前会话能传给子代理的模型 slug，询问 large / medium / small 推理预算，写入始终生效的规则 <code>~/.cursor/rules/pstack-models.mdc</code>（Claude Code 则为 <code>~/.claude/rules/pstack-models.md</code>）。<code>agents/poteto-agent.md</code> 是剧本步骤里默认派出的子代理，启动前必须读完整份 <code>poteto-mode/SKILL.md</code>；换成 <code>generalPurpose</code> 会被明确视为会跑偏。另一个子代理 <code>comment-sicko</code> 只审注释、不动业务代码。</li>
+<li><strong>跨 Harness 适配层</strong>。技能正文使用 Cursor 的工具名与路径；Claude Code 会话先读那份映射表，再把每处名称翻译过去。适配的目标是同一套剧本在两个运行时里语义对齐，而不是维护两套 skill。</li>
+</ol>
+<p>还有一条贯穿各层的约束，写在 <code>poteto-mode</code> 的 Autonomy 节：可逆的事直接做；force-push 到共享分支、部署、删数据、对客户发消息，必须停下来。会话里如果说了“don't stop / going to bed / run until done”，才进入持续推进。判断上它要求可以回答“不”，推荐是判断而不是附和。</p>
+</section>
+
+<section id="catalog">
+<h2>3. 核心组件全景</h2>
+<p>先把盘点数字放在一起，避免后文引用时漂移：</p>
+<table>
+<thead><tr><th>对象</th><th>数量</th><th>位置</th></tr></thead>
+<tbody>
+<tr><td>Skill 目录（含原则）</td><td>59</td><td><code>skills/*/SKILL.md</code></td></tr>
+<tr><td>其中功能型 skill</td><td>35</td><td>非 <code>principle-*</code></td></tr>
+<tr><td>其中 principle skill</td><td>24</td><td><code>skills/principle-*/</code></td></tr>
+<tr><td>Playbook</td><td>22</td><td><code>skills/poteto-mode/playbooks/*.md</code></td></tr>
+<tr><td>Agent 定义</td><td>2</td><td><code>agents/poteto-agent.md</code>、<code>agents/comment-sicko.md</code></td></tr>
+<tr><td>指南文档</td><td>11</td><td><code>docs/guide/README.md</code> + <code>01</code>–<code>10</code></td></tr>
+<tr><td>Harness 适配文档</td><td>1</td><td><code>docs/harness/claude-code.md</code></td></tr>
+</tbody>
+</table>
+<p>README 的 skills 表恰好列出了全部 35 个功能型 skill；原则另有一张 24 行的表，分类与 <code>poteto-mode</code> 的 Principles 索引一致。指南第 8 章也写的是“pstack ships 24 principles”。</p>
+
+<h3 id="playbooks">3.1 Playbook 家族：先看退出边界</h3>
+<p>22 份剧本几乎都用一句加粗的 “You own …” 起头，先声明代理在这场任务里拥有什么、不拥有什么。这比步骤列表更值得先看。按工作性质分成五组：</p>
+
+<p><strong>理解与诊断。</strong>交付的是判断，不是补丁。</p>
+<table>
+<thead><tr><th>剧本</th><th>触发与定位</th><th>退出边界</th></tr></thead>
+<tbody>
+<tr><td><code>investigation</code></td><td>只读问题：怎么工作、为何这样建、我们有没有把握</td><td>给出有引用的解释或取舍表；不改代码</td></tr>
+<tr><td><code>runtime-forensics</code></td><td>泄漏、空转 CPU、画面抖动等活体现场</td><td>交付带证据的诊断，默认不修；原因清楚后再交给 Bug fix 或 Perf</td></tr>
+<tr><td><code>trace-forensics</code></td><td>已经抓到的 cpuprofile / trace / spindump / heap snapshot</td><td>从制品映射回源码位置，同样以诊断为交付物</td></tr>
+</tbody>
+</table>
+
+<p><strong>构建。</strong>每类构建都把“先钉住什么”写进剧本，避免一上来就改。</p>
+<table>
+<thead><tr><th>剧本</th><th>触发与定位</th><th>退出边界</th></tr></thead>
+<tbody>
+<tr><td><code>bug-fix</code></td><td>复现缺陷、追根因、带运行时证据修复</td><td>同一表面上复现先失败、修复后通过；单元测试不能单独充当“bug 不存在”</td></tr>
+<tr><td><code>feature</code></td><td>新行为或改行为，先命名数据形状再实现</td><td>交付实现、选择与验证；跨函数边界要先走 architect</td></tr>
+<tr><td><code>refactoring</code></td><td>只改结构，行为必须保持</td><td>先记录当前输出再证明不变；禁止夹带新行为</td></tr>
+<tr><td><code>prototype</code></td><td>用即弃草图把设计或经验分歧变便宜</td><td>代理拥有的是设计决策，不是这份代码；正式构建走 Feature</td></tr>
+<tr><td><code>visual-parity</code></td><td>两个实现要像素级等价</td><td>基线就是规格，代理不得改基线；用图像 diff，不靠肉眼</td></tr>
+<tr><td><code>perf-issue</code></td><td>对一次测到的变慢追因并对照基线改进</td><td>每个数字都要过 benchmark-checklist；禁止只读源码不测量</td></tr>
+<tr><td><code>hillclimb</code></td><td>对一个指标做持续、可重复的改进循环</td><td>一次一个假说，冻结测量工具，留下赢的提交、回退其余；一次性修复应走 Bug fix / Perf</td></tr>
+</tbody>
+</table>
+
+<p><strong>验证与发布。</strong>把“写完”和“可以合”拆开。</p>
+<table>
+<thead><tr><th>剧本</th><th>触发与定位</th><th>退出边界</th></tr></thead>
+<tbody>
+<tr><td><code>opening-a-pr</code></td><td>每个其他剧本结尾都会调用</td><td>在 worktree 里整理成小提交并打开可评审的 PR；<strong>不</strong>自动开始 Babysit</td></tr>
+<tr><td><code>babysit</code></td><td>把 PR 或一组 PR 推到 merge-ready：冲突、评论、CI</td><td>可声明 <code>drive</code> / <code>threads-only</code> / <code>check</code>；<strong>绝不 rebase、改目标或 force-push</strong>；<strong>永不合并</strong>，合不合并是人的决定</td></tr>
+<tr><td><code>shipping</code></td><td>对已经变绿的一组 PR 做独立验证再落地</td><td>写代码的代理不得审判自己的改动；只合自下而上、连续已验证的那一段，中间有缺口就停</td></tr>
+</tbody>
+</table>
+
+<p><strong>长程任务、队列与交接。</strong>这些剧本处理的是“人走开之后怎么办”。</p>
+<table>
+<thead><tr><th>剧本</th><th>触发与定位</th><th>退出边界</th></tr></thead>
+<tbody>
+<tr><td><code>autonomous-run</code></td><td>长时间不停地做到完成</td><td>先写可判定谓词，再用 Cursor 内置 <code>/loop</code> 唤醒；平台不是停止条件，不许放宽谓词来宣布胜利</td></tr>
+<tr><td><code>autopilot-full</code></td><td>一组互相独立的 PR，每条有一个 owner，跑到合并</td><td>owner 不凭自己的结论合并；要由没写过这些代码的 swarm 验证将要落地的补丁</td></tr>
+<tr><td><code>autopilot-stack</code></td><td>同一套流程，但不合并</td><td>验证后交给操作者；一个 PR 只有在构建于另一个 PR 之上时才允许堆叠</td></tr>
+<tr><td><code>multi-phase-plan</code></td><td>跨阶段或要拆成一组 PR 的工作</td><td><strong>计划就是交付物，禁止实现</strong>；你说“开始”之后才进入执行</td></tr>
+<tr><td><code>session-pickup</code></td><td>接手先前代理未完成的分支</td><td>把既有记录当权威，验证继承来的声明，而不是把已完成的工作重做一遍</td></tr>
+<tr><td><code>pause-safely</code></td><td>干净地挂起，便于以后恢复</td><td>只在明确要求暂停时触发；“keep going / going to bed, keep going / don't stop”<strong>不得</strong>走暂停</td></tr>
+</tbody>
+</table>
+
+<p><strong>元工作与卫生。</strong></p>
+<table>
+<thead><tr><th>剧本</th><th>触发与定位</th><th>退出边界</th></tr></thead>
+<tbody>
+<tr><td><code>authoring-a-skill</code></td><td>编写或修改一份 <code>SKILL.md</code></td><td>走 Cursor 内置 <code>create-skill</code>，校验 frontmatter 与链接，再走 Opening a PR；拿不准就删，只留会改变决策的句子</td></tr>
+<tr><td><code>eval</code></td><td>盲测一次 skill 或提示词改动对行为的影响</td><td>候选人不得知道自己在被评估，也不得知道彼此存在；从实际读过的文件而不是口头声明来打分</td></tr>
+<tr><td><code>worktree-cleanup</code></td><td>清理已合并或废弃的 worktree，以及过期的 iOS 模拟器等</td><td>这是唯一会在没有代码评审的情况下删除用户状态的剧本，未提交改动和仍被会话占用的树必须先停下来问人</td></tr>
+</tbody>
+</table>
+<p>README 写 “i don't believe in planning. the best spec is code.” 并不是没有计划剧本，而是把计划降成非默认路径：设计先用原型在代码里结算，写下来的计划出现在设计已经稳定之后，并且明确禁止一边写计划一边开工。</p>
+
+<h3 id="skills">3.2 功能型 Skills：按生命周期看</h3>
+<p>35 个功能型 skill 不必逐条背。按一次工程任务的生命周期归类，用途会清楚得多。方括号里是 skill 目录名。</p>
+
+<div class="stack">
+  <div><strong>需求与提示词打磨</strong> — <code>in-your-own-words</code> 先复述目标和问题，不进入剧本；<code>sharpen</code> 把提示改深不改大，交回改写后的提示，自己不动手；<code>reframe</code> 在你还叫不出要做的东西时，借专业术语和邻域类比重写描述；<code>poteto-help</code> 只指路，交给你一条稍后可以发送的提示。</div>
+  <div><strong>代码理解与上下文恢复</strong> — <code>how</code> 讲清现在怎么跑；<code>why</code> 从提交和 PR 讨论还原“当初为什么这样”，记录里没有的就承认没有；<code>teach</code> 把 how 与 why 织成一篇能被反驳的说明；<code>recall</code> 从自己的近期会话和共享记录重建专题上下文；<code>ketchup</code> / <code>ketchup-video</code> 用白话或短视频交代“自你上次发言以来发生了什么”，并列出会卡住你的决策。</div>
+  <div><strong>架构与并行探索</strong> — <code>architect</code> 在跨函数边界之前先把类型、签名和模块边界画出来；<code>arena</code> 对同一份 brief 并行出多种方案再嫁接；<code>swarm</code> 按切片或竞赛臂并行，汇总成一份报告；<code>interrogate</code> 让不同模型试着打穿改动，只保留跑得出来的发现；<code>blast-radius</code> 追问一个看似很小的改动还会弄坏什么，并且必须用运行来证明那个“所以它安全”的事实；<code>figure-it-out</code> 在没有现成剧本时先设计可审计的流程。</div>
+  <div><strong>实现与对抗评审</strong> — <code>tdd</code> 只在有便宜的局部测试路径、或用户明确要求时启用；<code>typescript-best-practices</code> 把类型原则落到 TS 句法，不会自动加载；<code>unslop</code> 清理文案里的 AI 腔；<code>no-comments</code> 另派 Comment Sicko 审注释，作者自己不审自己的注释；<code>technical-writing</code> 用 Diátaxis + Google 开发者文风等分层标准写文档和 PR 描述；<code>bro</code> 把上一条回复改写成没有行话的人话。</div>
+  <div><strong>验证与形式化验证</strong> — <code>create-verification-skill</code> / <code>maintain-verification-skill</code> 生成并维护项目内的 <code>verify-*</code> skill，让代理按用户路径驱动应用；<code>create-formal-verification-skill</code> / <code>maintain-formal-verification-skill</code> 针对测试很少走到的性质（竞态、重试、状态机、解析器）生成可重复检查；<code>statechart</code> 把 TLA+ 模型或 Lean 4 证明画成 Mermaid，标出最短出错路径或未证明的空隙；<code>benchmark-checklist</code> 用七个问题审查测到的数字；<code>show-me-your-work</code> 把关键决策写成可审计的 TSV。</div>
+  <div><strong>自我进化与元技能</strong> — <code>poteto-mode</code> 本身是入口与风格；<code>automate-me</code> 从你的会话记录生成个人 <code>&lt;name&gt;-mode</code>；<code>reflect</code> 从本轮转录提炼会改变未来决策的教训，并改到已有 skill 上（先等你批准）；<code>correct</code> 在仓库里把反复出现的错误变成结构约束。</div>
+  <div><strong>配置与工具</strong> — <code>setup-pstack</code> 是唯一允许被模型自动触发的 skill，负责按角色写模型规则；<code>make-bot-ui</code> 给 Grok Bot 用户做带 webhook 的操作页，发送密钥留在本机服务器，不进浏览器。</div>
+</div>
+
+<h3 id="principles">3.3 24 条原则：当作纠偏词汇，而不是教条清单</h3>
+<p>指南第 8 章把用法说死了：<strong>你并不去“调用”原则，你用它们的名字来转向</strong>。每条名字背后是一份已经读过的完整规则，所以一句“apply prove it works”比再写一段“请你务必认真测试”更准。代理还被要求在回复里写出这条规则改变了哪个决定；只有名字、没有决定，等于没应用。</p>
+<p>24 条按 <code>poteto-mode</code> 的索引分成五组：</p>
+<div class="grid2">
+  <div class="card"><h4>Core（10）</h4>Laziness Protocol、Foundational Thinking、Redesign from First Principles、Attack the Premise、Subtract Before You Add、Minimize Reader Load、Outcome-Oriented Execution、Experience First、Exhaust the Design Space、Build the Lever。决定“做多少”和“何时推倒重来”。</div>
+  <div class="card"><h4>Architecture（6）</h4>Model the Domain、Boundary Discipline、Type System Discipline、Make Operations Idempotent、Migrate Callers Then Delete Legacy APIs、Separate Before Serializing Shared State。决定状态、校验和兼容性放在哪里。</div>
+  <div class="card"><h4>Verification（5）</h4>Prove It Works、Fix Root Causes、Sequence Work into Verifiable Units、Test Behavior Not Implementation、Explain the Number。决定什么叫证据。</div>
+  <div class="card"><h4>Delegation 与 Meta（3）</h4>Guard the Context Window、Never Block on the Human；以及 Encode Lessons in Structure——同一条指示写到第二次，就应该变成 lint、类型、运行时检查或脚本，而不是再添一段文档。</div>
+</div>
+<p>原则 skill 本身通常很短。例如 <code>principle-prove-it-works</code> 全文的核心只有几句：直接检查真实产物；文件 mtime、自我汇报、缓存输出、“编译过了”都不算；检查失败时，先怀疑观察方法，再怀疑系统。短，是为了能被整份读完，并且能被那句纠偏语精确触发。</p>
+</section>
+
+<section id="ideas">
+<h2>4. 最值得借鉴的六个设计思想</h2>
+<p>目录再全，也只是材料。下面六条是我认为这套体系真正值得迁走的东西：不是某个 skill 的名字，而是它用结构解决的那类失败。</p>
+
+<h3 id="idea-routing">4.1 意图路由，加上几乎一刀切的“禁止自动触发”</h3>
+<p>在 Cursor 一类会把 skill 描述喂给模型的系统里，skill 越多，误触发和上下文膨胀越严重。pstack 的对策非常绝：除了 <code>setup-pstack</code>，全部加上 <code>disable-model-invocation: true</code>。配置类 skill 需要探测模型、改 always-applied 规则，允许它被“配置 pstack 模型 / 预算”这类话触发是合理的；一旦连 <code>/arena</code>、<code>/interrogate</code> 或某条原则也允许模型自行决定“现在该跑我了”，一次普通问答就可能点燃评审面板，token 和副作用都不可控。</p>
+<p>路由因此是显式的。用户打 <code>/poteto-mode</code>，或把某个 skill 收成 Custom Mode；剧本再在步骤里按名字加载叶子 skill。指南把“在提示词里枚举 skill 顺序”列为常见陷阱：剧本已经排过序，手写序列往往既重排又漏步。你要覆盖某个默认选择时再点名，而不是把调度权抢回来。</p>
+<p><code>poteto-help</code> 把这条原则用到了入口本身：它会给你答案和一份现成提示，但“因为一次 pstack 运行会花费真实 token，所以等你准备好再发送”。把“解释怎么做”和“真的开跑”分成两个动作，是成本治理，也是授权治理。</p>
+
+<h3 id="idea-guardrail">4.2 用 Playbook + Todo + Principle 给 Agent 上护栏</h3>
+<p>护栏不是再写一句“请认真一点”。pstack 把三件具体的事钉死。</p>
+<p>第一，剧本先声明所有权，再给步骤。Babysit 的第一句是“You own the merge frontier”，随后是“Babysitting never authorizes merging”；Multi-phase plan 写“You own the plan, not the code … Do not implement.” 所有权一句话就能挡住一类越权：把 CI 变绿理解成“可以合”，或把“写计划”理解成“顺便把代码也写了”。</p>
+<p>第二，匹配到剧本后，步骤被<strong>原样抄进 todolist</strong>。这看起来像形式，实际是把流程从模型的工作记忆里搬到可检查的外部状态。长对话里模型会忘步骤、会跳过“先复现”，待办列表让偏离可见，也让 Custom Mode 下短促的 “continue” 仍然走同一条轨道。</p>
+<p>第三，原则负责中途纠偏。最典型的是 Prove It Works：它针对的就是“编译通过 = 完成”这种代理幻觉。指南写得很硬：CLI 改动要跑真实命令，UI 改动要在运行中的应用里走一遍流程，存储改动要读回写入的值；回复里应带上命令和输出，跑不了就说 inconclusive，没有证据的自信是警告信号。<code>bug-fix</code> 还加了一句：单元测试展示的是分支行为，不是缺陷不存在。</p>
+<p>这三层叠在一起，效果是：默认路径已经够严，你偶尔只需要丢一句原则的名字，而不必把 SOP 再讲一遍。</p>
+
+<h3 id="idea-multiagent">4.3 多 Agent 协作拆成三种不同的范式</h3>
+<p>不少系统把“多开几个子代理”当成同一种技巧。pstack 把它们拆开，指南第 10 章把混用列为陷阱。</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph Arena["/arena 同题择优"]
+    A1["同一 brief × N"] --> A2["跨厂商评审"] --> A3["选底座并嫁接"] --> A4["再验证"]
+  end
+  subgraph Swarm["/swarm 切片或竞速"]
+    S1["按切片或竞赛臂拆分"] --> S2["各报 PASS / ISSUES / BLOCKED"] --> S3["父代理汇总成一份报告"]
+  end
+  subgraph Interrogate["/interrogate 对抗审查"]
+    I1["把改动和意图交给对手模型"] --> I2["用真实代码去打穿"] --> I3["只保留能复现的发现"]
+  end
+</pre>
+<ul>
+<li><code>/arena</code> 给每个候选同一份合同（prompt 就是合同），各自写到独立的 worktree 或目录。评审员来自<strong>另一家模型厂商</strong>；如果没有跨厂商模型可跑，协调者自己选底座，并说明这一情况。然后把落选方案里值得保留的部分嫁接过去再验证。它解决的是“一次尝试会把错误形状锁死”。</li>
+<li><code>/swarm</code> 做的是覆盖和竞速：按包、按功能图条目、按事先声明的竞赛臂拆开，父代理等待全部结果，返回一份紧凑报告，并标出缺口或掉队者。它没有“选底座再嫁接”这套仪式。用 arena 去做覆盖，或用 swarm 去综合设计，都是用错工具。</li>
+<li><code>/interrogate</code> 是对抗审查。对手可以提出怀疑，但一条发现只有在重新跑它的命令、并且这次失败确实破坏了既定意图时才留下。报告同时列出被丢掉的项和原因，人可以推翻裁决。对还没有代码的抽象计划跑 interrogate，会被这套规则浪费掉：没有可执行对象，对手发明的风险无法被证实，也就不该进入结论。</li>
+</ul>
+<p>默认面板在 <code>setup-pstack</code> 写出的规则里是 Fable 5.2 / Opus 5.5 / Gemini 4 Neon。面板角色的值是列表，<strong>列表长度就是并行度</strong>。这把“开几个评审员”从提示词里的愿望，变成一条可编辑的配置。</p>
+
+<h3 id="idea-verify">4.4 立体验证：从测试，到按用户路径驱动，再到形式化</h3>
+<p>pstack 并不把“再补几个单测”当成验证的终点。它把验证看成一层层逼近真实风险的基础设施。</p>
+<ol>
+<li><strong>测试与行为断言。</strong><code>tdd</code> 有明确的启用条件：用户要求，或缺陷有便宜的局部测试目标；路径不清、昂贵、偏集成时就跳过，改用更接近真实的可执行检查。配套原则是 Test Behavior, Not Implementation：断言用户能观察到的行为，内部重构不该弄红测试。</li>
+<li><strong>项目内的 <code>verify-*</code> skill。</strong><code>create-verification-skill</code> 先访谈仓库而不是访谈人：应用怎么启动、用什么驱动（已有 harness、浏览器 / CDP、PTY 或纯 HTTP）、什么证据能证明行为、两套实例能否并行。它写出带 Launch / Doctor / Drive / Evidence / Cleanup 的 skill 和功能图，并且在交付前自己先跑通一遍；这次证明失败，输出就不能用。<code>maintain-verification-skill</code> 用只读的源码阅读器加一次真机遍历来防漂移，结论只能是 clean / changed / blocked，并且<strong>绝不改产品代码</strong>——真机若抓到产品回归，要报告回归，而不是改文档把它藏起来。</li>
+<li><strong>形式化验证与可视化。</strong>测试走到的是有人想到要写的案例；租约、重试重叠、锁在写入中过期，往往不在其中。<code>create-formal-verification-skill</code> 为这类性质选择工具（顺序问题默认倾向 TLA+ 模型检查；“对每个输入都成立”则尽量在代码上跑验证器），并且要求：先在一份故意写坏的变体上看到检查失败，否则一次从未失败过的检查什么也证明不了。产品代码默认不动。<code>statechart</code> 再把模型或 Lean 4 证明画成 Mermaid，用读者的语言给出最短出错路径，并在交接前用真实代码复现，避免把建模错误当成产品缺陷。</li>
+<li><strong>数字本身也要被审查。</strong><code>benchmark-checklist</code> 是 Explain the Number 的操作版，七问包括：谁限制了这个数字、两侧是否按生产方式调优、是否打破物理上限、有没有报错或算错、交替跑是否可重复、对用户等待路径是否有意义、被计时的区域内工作是否真的发生过。Perf issue 和 Hillclimb 剧本会强制走这套清单。</li>
+</ol>
+<p>Shipping 把同一思想用到发布：每个 PR 由<strong>没写过它的</strong>新鲜代理做现场行为验证，再自下而上合连续已验证的一段。绿的 CI 只说明这一头通过了检查，不等于可以安全落地。</p>
+
+<h3 id="idea-evolve">4.5 自我进化：把一次踩坑写成结构性约束</h3>
+<p>如果教训只留在聊天里，下一轮代理还会再犯。pstack 给了四条由弱到强的沉淀路径，而且刻意让它们做不同的事。</p>
+<ul>
+<li><code>/reflect</code> 读本轮转录，只保留会改变未来代理工作的教训，分成 Accepted / Rejected / Backlog，<strong>改 skill 之前必须等你批准</strong>。一两次怪异经历是轶事，不是规则。</li>
+<li><code>/correct</code> 面向“你已经纠正过很多次”的错误类别。优先级写得很死：先用架构或更好的数据结构让错误不可能发生，再用类型或能指出修法的 lint / CI 拦住，然后才是测试，文档和 agent 规则排在最后——因为跳过一段文字不会失败。每个新检查还要在一次真实的历史错误上证明自己会失败。人肉评审不在这个列表里：如果每次 PR 都靠同一位审阅者抓住同一类错误，那本身就是要修的问题。</li>
+<li><code>/automate-me</code> 不靠你自我描述风格，而是从近期转录里挖出反复出现的偏好，生成个人 <code>&lt;name&gt;-mode</code>，经 <code>unslop</code> 后从 worktree 开 PR。pstack 仍是底座，你的 mode 是叠在上面的路由层。</li>
+<li>Eval 剧本专门对付观察者效应。候选人接到的是看起来像普通任务的 brief，目录是清洗过的，提示里不能出现 “eval” 或 “candidate”，也不能知道彼此存在。一个评判员在中性标签下打分。指南建议：先读完输出再接受裁决；如果你和评判员意见相反，先怀疑评分标准，再怀疑自己的判断。</li>
+</ul>
+<p>Encode Lessons in Structure 是这条线的元原则。同一条指示写第二次，就应该变成仓库里的检查，而不是 skill 里又多一段话。skill 文字会累积、会过拟合一次失败；能让错误无法表示的类型，比再强调一次更稳。</p>
+
+<h3 id="idea-cost">4.6 成本治理，以及长程任务如何防漂移</h3>
+<p>严谨是花钱的。pstack 没有假装这一点不存在，而是把花费变成可配置的角色和预算。</p>
+<p>默认（与 large 预算一致）：功能、重构、修 bug、性能、hillclimb，以及判断和文案，走 Opus 5.5 的 <code>xhigh</code>（slug 带 <code>-fast</code>）；swarm worker 和验证默认 <code>high</code>；评审面板是 Fable 5.2 / Opus 5.5 / Gemini 4 Neon。没有任何角色跑过 <code>xhigh</code>。在面板之外，Fable 5.2 只在你点名、或同一份 brief 连续两次 Opus 5.5 都失败之后才上。这是在用制度限制“最贵的模型随时出场”。</p>
+<p><code>medium</code> 把各角色的努力降一档，<code>small</code> 降两档。某个角色写成 <code>inherit-parent</code> 或 <code>auto</code>，表示子代理继承父会话模型——指南特别提醒，这两个值不是模型 slug。缩短面板列表就能直接减少并行子代理数。指南还建议：明显的小改动不必走 <code>/poteto-mode</code>。</p>
+<p>长程任务的防漂移靠的不是“再坚持一会儿”，而是几件可检查的事：</p>
+<ul>
+<li><strong>完成条件必须可判定。</strong>Autonomous run 要求在第一轮之前写出谓词。“做四小时”或“做得更好”给不了 <code>/loop</code> 可执行的检查，早上只会看到四小时的动作，而不是一个结果。</li>
+<li><strong>隔离再并行。</strong>同一台机器、同一个工作树上开多个代理，会争端口、争构建产物、互相覆盖。干净的做法是云端子代理各用各的 VM 和分支；必须本地时，每个尝试一个 worktree。这是 Separate Before Serializing Shared State 的具体化：先取消共享，再谈加锁。</li>
+<li><strong>决策留下轨迹。</strong><code>show-me-your-work</code> 默认在本地写 TSV（时间、阶段、决定、理由、证据指针、结果）。隔夜任务还会再派一个不同模型家族的审阅者读轨迹和转录，回复末尾给出 Attention 节，供你先审可疑之处，而不是把整夜记录重读一遍。</li>
+<li><strong>暂停和接手是一等公民。</strong>Pause safely 会做完或撤回当前步骤、提交检查点、写下恢复说明；Session pickup 从那份说明继续，并把既有记录当权威。Loop 本身则被要求：没有帮助的改动要丢弃，平台时换方法而不是放宽目标，真正的死胡同要停下来写原因，而不是创造性地重新解释目标。</li>
+</ul>
+<p>指南把“先赢得信任，再打开循环”写在 Overnight 一章的开头。一个还不能验证自己工作的循环，只会更快地制造未检查的产物。验证 skill 先跑通，循环才有资格无人值守。</p>
+</section>
+
+<section id="practice">
+<h2>5. 实战上手，以及如何迁到自己的体系里</h2>
+
+<h3 id="install">5.1 安装与正确打开方式</h3>
+<p>在 Cursor 对话里执行 <code>/add-plugin pstack</code>，然后跑一次 <code>/setup-pstack</code>：选预算、确认各角色的模型，让它写入 always-applied 规则。新规则对<strong>新会话</strong>生效，所以设完应新开一个聊天。设置结束时它可能提议生成 <code>verify-*</code> 和形式化验证 skill，各问一次；指南认为，如果只能在 pstack 里做一件事，生成验证 skill 的回报通常最大——代理能检查自己的工作，你才不再是流水线上的人工质检。</p>
+<p>跑任务时，从 <code>/</code> 菜单选中 <code>/poteto-mode</code> 再输入目标。若希望整段对话都保持这个模式，要用 <strong>Option+Enter</strong>（Windows 为 <strong>Alt+Enter</strong>）把它收成 Custom Mode，而不是按 Enter 只附着一次。指南给的最小有用提示很短，例如：</p>
+<pre><code class="language-text">/poteto-mode the export writes duplicate rows when a retry lands mid-run. repro first, then fix and verify.</code></pre>
+<p>不必点名剧本。可判定的完成条件，再加上 “repro first” 这类真实约束，就已经是路由信号。换题时写 <code>new task</code>，否则一个正处于 Feature 中途的模式，会把你的新问题当成下一步功能实现。</p>
+
+<h3 id="cost">5.2 把费用先定下来</h3>
+<p>子代理和评审面板是这套严谨的标价。要省，就在制度里省，而不是在任务中途劝模型“简单一点”：</p>
+<ul>
+<li>把预算改成 medium 或 small，或把实现角色换成更便宜、更快跑的模型，主会话仍用强模型做判断。</li>
+<li>不需要跨厂商评审的角色写成 <code>auto</code> / <code>inherit-parent</code>。</li>
+<li>缩短 <code>arena runners</code> / <code>interrogate reviewers</code> 列表。</li>
+<li>把 <code>/poteto-mode</code> 留给需要严谨的工作；一行显而易见的改动直接说就行。</li>
+</ul>
+
+<h3 id="migrate">5.3 迁移时不要原样复制 59 个 skill</h3>
+<p>指南自己也说：第一天不需要很多 skill，甚至不必上整份插件。先普通地提示，观察失败重复出现的地方，再补 skill 或检查。若要把设计迁到自己的 Agent 或技能体系，更值得搬走的是结构，而不是目录名：</p>
+<ol>
+<li><strong>做一个入口，而不是暴露整张菜单。</strong>让默认路径负责匹配流程；工具 skill 默认不可被模型自行调用，只在入口或步骤里按名字加载。</li>
+<li><strong>给每类任务写退出边界，而不是只写步骤。</strong>“推到可合并，但不要合”“只写计划，不要实现”“诊断不是修复”这类句子，能防止一类很常见的善意越权。</li>
+<li><strong>把流程外置到待办或状态文件。</strong>步骤如果只存在于上下文窗口里，长任务一定会丢。</li>
+<li><strong>准备一组短的、可点名的原则。</strong>目的是纠偏词汇。一条原则必须短到能被整份读完，并且改变一个具体决定。</li>
+<li><strong>先把验证变成仓库里的基础设施。</strong>给代理一条稳定的“按用户方式驱动应用并留下证据”的路径，再谈循环和并行。形式化验证留给故障昂贵、测试又很难走到的性质，并且要先在坏例子上看到检查会失败。</li>
+<li><strong>并行前先取消共享，评审时让写代码的人回避。</strong>独立 worktree 或独立机器；合并前的验证由没写过这批代码的代理做。</li>
+<li><strong>把重复错误从聊天里赶进仓库。</strong>架构和类型优先，文档最后；新检查要在历史失误上证明自己有效。</li>
+</ol>
+<p>有意不要搬的，是把某一家的口味（例如注释少到什么程度、提交信息必须用哪套标题）当成普遍真理。那一层正是 <code>/automate-me</code> 要留给使用者自己生成的。pstack 有价值的是它把口味、流程、验证和治理分到了不同的层，而不是它恰好喜欢某种文风。</p>
+</section>
+
+<section id="refs">
+<h2>6. 参考资料</h2>
+<p>下列链接指向公开仓库与官方文档，均可直接打开。本地盘点以 pstack <strong>0.15.50</strong> 为准。</p>
+<ol class="refs">
+<li>插件主页与源码树：<a href="https://github.com/cursor/plugins/tree/main/pstack">https://github.com/cursor/plugins/tree/main/pstack</a></li>
+<li>README（安装、22 个 playbook 与 skill / 原则总表）：<a href="https://github.com/cursor/plugins/blob/main/pstack/README.md">pstack/README.md</a></li>
+<li>指南目录（10 章加索引）：<a href="https://github.com/cursor/plugins/tree/main/pstack/docs/guide">pstack/docs/guide</a></li>
+<li>Claude Code 适配表：<a href="https://github.com/cursor/plugins/blob/main/pstack/docs/harness/claude-code.md">pstack/docs/harness/claude-code.md</a></li>
+<li>入口 skill：<a href="https://github.com/cursor/plugins/blob/main/pstack/skills/poteto-mode/SKILL.md">skills/poteto-mode/SKILL.md</a></li>
+<li>Playbook 目录：<a href="https://github.com/cursor/plugins/tree/main/pstack/skills/poteto-mode/playbooks">skills/poteto-mode/playbooks</a></li>
+<li>模型与预算：<a href="https://github.com/cursor/plugins/blob/main/pstack/skills/setup-pstack/SKILL.md">skills/setup-pstack/SKILL.md</a></li>
+<li>Cursor 将 skill 收成 Custom Mode 的说明：<a href="https://cursor.com/docs/skills#using-a-skill-as-a-custom-mode">cursor.com/docs/skills</a></li>
+</ol>
+</section>
